@@ -80,9 +80,9 @@ function formatFinding(finding) {
   return `${finding.severity} ${finding.code}: ${finding.message}${finding.path ? ` (at ${finding.path})` : ''}`;
 }
 
-function explainUploadFailure(status, body) {
+function explainUploadFailure(status, body, unauthorizedHint) {
   if (status === 401) {
-    return `${body}\nThe API refused the token. This usually means the OIDC client lacks the Keycloak "basic" client scope, so its token carries no "sub" claim; ask whoever administers Keycloak clients to add that scope.`;
+    return `${body}\n${unauthorizedHint}`;
   }
   if (status !== 422) return null;
   let rejection;
@@ -204,18 +204,93 @@ async function writeResults(results, apiBaseUrl) {
   ].join('\n'));
 }
 
+// The audience a GitHub OIDC token is requested for: the API's origin, which
+// is what the Resource Repository pins per environment (AUTH_AUDIENCES), so a
+// trailing slash or path on api-base-url cannot change it.
+function origin(apiBaseUrl) {
+  try {
+    return new URL(apiBaseUrl).origin;
+  } catch {
+    throw new Error(`api-base-url is not a URL: ${apiBaseUrl}`);
+  }
+}
+
+// The subject a token names, read without verifying it, so the log says
+// which caller to grant in the Resource Repository's admin tool.
+function tokenSubject(token) {
+  try {
+    return JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub;
+  } catch {
+    return undefined;
+  }
+}
+
+// How the action gets its bearer token: the client-credentials grant when
+// client-id and client-secret are set, otherwise the job's GitHub OIDC token,
+// which needs no secret at all.
+function tokenSource({clientId, clientSecret, tokenUrl, audience, retries}) {
+  if (clientId || clientSecret) {
+    if (!clientId || !clientSecret) {
+      throw new Error('client-id and client-secret go together: set both for the client-credentials grant, or neither to use the job\'s GitHub OIDC token');
+    }
+    if (!tokenUrl) {
+      throw new Error('Input required and not supplied: token-url');
+    }
+    workflowCommand('add-mask', clientSecret);
+    return {
+      unauthorizedHint: 'The API refused the token. This usually means the OIDC client lacks the Keycloak "basic" client scope, so its token carries no "sub" claim; ask whoever administers Keycloak clients to add that scope.',
+      async token() {
+        const response = await requestWithRetries(tokenUrl, {
+          method: 'POST',
+          headers: {'content-type': 'application/x-www-form-urlencoded'},
+          body: new URLSearchParams({grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret}),
+        }, retries, 'Token exchange request');
+        const {json} = await parseJsonResponse(response, 'Token exchange');
+        if (typeof json.access_token !== 'string' || !json.access_token) {
+          throw new Error('Token exchange response did not contain an access_token');
+        }
+        return json.access_token;
+      },
+    };
+  }
+
+  const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken) {
+    throw new Error('No client-id is set, so the action authenticates with the job\'s GitHub OIDC token, but the job cannot request one: give the job `permissions: id-token: write` (a called workflow needs it from its caller\'s job too), or set client-id and client-secret');
+  }
+  let logged = false;
+  return {
+    unauthorizedHint: `The API refused the job's GitHub OIDC token for audience ${audience}. The Resource Repository must trust this GitHub server's token issuer with that audience (AUTH_ISSUERS, AUTH_AUDIENCES), and on github.com only your organization's tokens (AUTH_REQUIRED_CLAIMS).`,
+    async token() {
+      const url = new URL(requestUrl);
+      url.searchParams.set('audience', audience);
+      const response = await requestWithRetries(url, {
+        headers: {authorization: `bearer ${requestToken}`},
+      }, retries, 'GitHub OIDC token request');
+      const {json} = await parseJsonResponse(response, 'GitHub OIDC token request');
+      if (typeof json.value !== 'string' || !json.value) {
+        throw new Error('GitHub OIDC token response did not contain a value');
+      }
+      if (!logged) {
+        logged = true;
+        console.log(`Authenticating with the job's GitHub OIDC token for audience ${audience}, as ${tokenSubject(json.value) ?? 'an unknown subject'}; grant that subject in the Resource Repository's admin tool (Admin > User access) after its first call.`);
+      }
+      return json.value;
+    },
+  };
+}
+
 async function run({now = new Date()} = {}) {
   const fileSpec = input('FILE', true);
   const resourceType = input('RESOURCE-TYPE', true);
   const apiBaseUrl = input('API-BASE-URL', true);
-  const clientId = input('CLIENT-ID', true);
-  const clientSecret = input('CLIENT-SECRET', true);
-  const tokenUrl = input('TOKEN-URL', true);
+  const clientId = input('CLIENT-ID');
+  const clientSecret = input('CLIENT-SECRET');
+  const tokenUrl = input('TOKEN-URL');
   const releaseAction = input('RELEASE-ACTION');
   const retriesInput = input('RETRIES') || '3';
   const retries = Number.parseInt(retriesInput, 10);
-
-  workflowCommand('add-mask', clientSecret);
 
   if (!Number.isInteger(retries) || retries < 0) {
     throw new Error(`retries must be a non-negative integer, got: ${retriesInput}`);
@@ -245,33 +320,21 @@ async function run({now = new Date()} = {}) {
       throw new Error('signatures must be a JSON array of {"keyId", "algorithm", "signature"}, but it is not an array');
     }
   }
+  const auth = tokenSource({clientId, clientSecret, tokenUrl, audience: input('AUDIENCE') || origin(apiBaseUrl), retries});
   const batchName = input('BATCH-NAME').trim() || defaultBatchName(resourceType, now);
   if ([...batchName].length > MAX_BATCH_NAME_LENGTH) {
     throw new Error(`batch-name must be at most ${MAX_BATCH_NAME_LENGTH} characters, got ${[...batchName].length}: ${batchName}`);
   }
-
-  const tokenBody = new URLSearchParams({
-    grant_type: 'client_credentials',
-    client_id: clientId,
-    client_secret: clientSecret,
-  });
-  const tokenResponse = await requestWithRetries(tokenUrl, {
-    method: 'POST',
-    headers: {'content-type': 'application/x-www-form-urlencoded'},
-    body: tokenBody,
-  }, retries, 'Token exchange request');
-  const {json: tokenJson} = await parseJsonResponse(tokenResponse, 'Token exchange');
-  const apiToken = tokenJson.access_token;
-  if (typeof apiToken !== 'string' || !apiToken) {
-    throw new Error('Token exchange response did not contain an access_token');
-  }
-  workflowCommand('add-mask', apiToken);
 
   const baseUrl = apiBaseUrl.replace(/\/$/, '');
   const results = [];
   try {
     for (const filePath of files) {
       const name = filename || path.basename(filePath);
+      // A fresh token per file: GitHub's OIDC tokens last minutes, and a
+      // large file can take longer than that to send.
+      const apiToken = await auth.token();
+      workflowCommand('add-mask', apiToken);
       const sha256 = await sha256File(filePath);
       const form = new FormData();
       form.append('file', await openAsBlob(filePath), name);
@@ -296,7 +359,7 @@ async function run({now = new Date()} = {}) {
         headers: {authorization: `Bearer ${apiToken}`},
         body: form,
       }, retries, `Resource upload request for ${name}`);
-      const {body, json} = await parseJsonResponse(uploadResponse, `Resource upload of ${name}`, explainUploadFailure);
+      const {body, json} = await parseJsonResponse(uploadResponse, `Resource upload of ${name}`, (status, text) => explainUploadFailure(status, text, auth.unauthorizedHint));
       // Stored even when the check below fails, so outputs still name it for cleanup.
       results.push({name, sha256, body, json});
 

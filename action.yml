@@ -42,15 +42,18 @@ inputs:
     description: 'Base URL of the Resource Repository API'
     required: true
   client-id:
-    description: 'OIDC client ID for the client-credentials grant this action exchanges for a bearer token before upload.'
-    required: true
+    description: 'OIDC client ID for the client-credentials grant. Leave it and client-secret unset to authenticate with the job''s GitHub OIDC token instead, which needs `permissions: id-token: write` and no secret.'
+    required: false
   client-secret:
-    description: 'OIDC client secret. Pass via secrets — never hardcode.'
-    required: true
+    description: 'OIDC client secret, with client-id. Pass via secrets — never hardcode.'
+    required: false
   token-url:
-    description: 'OIDC token endpoint to exchange client-id/client-secret at. Defaults to the shared ADI realm used by all environments — override only if your client lives in a different realm.'
+    description: 'OIDC token endpoint to exchange client-id/client-secret at. Defaults to the shared ADI realm used by all environments — override only if your client lives in a different realm. Unused with the GitHub OIDC token.'
     required: false
     default: 'https://identity.snapone.com/realms/ADI/protocol/openid-connect/token'
+  audience:
+    description: 'Audience to request the GitHub OIDC token for. Defaults to the origin of api-base-url, which is what the Resource Repository expects. Unused with client-id.'
+    required: false
   retries:
     description: 'Retry attempts for transient network/5xx failures'
     required: false

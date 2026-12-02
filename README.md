@@ -9,6 +9,18 @@ no tools or packages to be installed on the runner.
 ## Usage
 
 ```yaml
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: resource-repository
+    permissions:
+      contents: read
+      id-token: write # lets the action request the job's GitHub OIDC token
+    steps:
+      # ... build dist/mydriver.c4z ...
+```
+
+```yaml
 - name: Upload driver package
   uses: snap-one/upload-resource@v1
   id: upload
@@ -18,8 +30,6 @@ no tools or packages to be installed on the runner.
     version: ${{ github.ref_name }}
     metadata: '{"platform":"control4"}'
     api-base-url: https://resources.snapone.com
-    client-id: ${{ vars.RESOURCE_REPOSITORY_CLIENT_ID }}
-    client-secret: ${{ secrets.RESOURCE_REPOSITORY_CLIENT_SECRET }}
 
 - run: echo "Uploaded ${{ steps.upload.outputs.resource-id }} v${{ steps.upload.outputs.resource-version }} into ${{ steps.upload.outputs.batch-name }}"
 ```
@@ -36,8 +46,6 @@ Uploading several files into one batch, one path per line, with `*` wildcards in
     resource-type: driver
     version: ${{ github.ref_name }}
     api-base-url: https://resources.snapone.com
-    client-id: ${{ vars.RESOURCE_REPOSITORY_CLIENT_ID }}
-    client-secret: ${{ secrets.RESOURCE_REPOSITORY_CLIENT_SECRET }}
 
 - env:
     RESOURCE_IDS: ${{ steps.upload.outputs.resource-ids }}
@@ -57,8 +65,6 @@ Gating a release behind a feature flag instead of the default beta (`ManualAppro
     provider: split
     project: home-automation
     api-base-url: https://resources.snapone.com
-    client-id: ${{ vars.RESOURCE_REPOSITORY_CLIENT_ID }}
-    client-secret: ${{ secrets.RESOURCE_REPOSITORY_CLIENT_SECRET }}
 ```
 
 Sending a publisher signature with the upload, so the Resource Repository verifies and stores it before anything is saved:
@@ -80,16 +86,26 @@ Sending a publisher signature with the upload, so the Resource Repository verifi
     version: ${{ github.ref_name }}
     signatures: ${{ steps.sign.outputs.signatures }}
     api-base-url: https://resources.snapone.com
-    client-id: ${{ vars.RESOURCE_REPOSITORY_CLIENT_ID }}
-    client-secret: ${{ secrets.RESOURCE_REPOSITORY_CLIENT_SECRET }}
 ```
 
-Ask whoever administers Keycloak clients for `client-id`/`client-secret`: a
-confidential, client-credentials-only client scoped `resources:write`, with the
-`basic` client scope so its tokens carry `sub` (see
-[resource-repository's Keycloak requirements doc](https://github.com/snap-one/resource-repository/blob/main/docs/keycloak-requirements.md)).
-`token-url` defaults to the shared realm every environment uses, so you don't
-need to know it. Only set it if your client lives elsewhere.
+## Authentication
+
+With no `client-id`, the action authenticates with the job's GitHub OIDC token, so there is no secret to store or rotate.
+The job needs `permissions: id-token: write`; a called workflow (`workflow_call`) gets it only if its caller's job grants it too.
+The token is requested for the origin of `api-base-url` (`https://resources.snapone.com`), which is the audience each Resource Repository environment expects, so a stage token is refused by prod; set `audience` only if yours expects another.
+A fresh token is requested for every file, since each lasts only minutes.
+
+The Resource Repository records the job on its first call, under the token's `sub`, which the step log prints.
+Ask a Resource Repository admin to grant that subject `resources:write` in **Admin > User access**, then re-run: until then the upload gets HTTP 403.
+Run the job in a GitHub environment, as above: the `sub` is then `repo:<org>/<repo>:environment:<name>` (or with numeric IDs, `repo:<org>@<id>/<repo>@<id>:environment:<name>`), the same for every run.
+Without one it names the branch or tag, so every release tag would be a new subject to grant.
+Anything that can run a job in that environment uploads with its grant, so limit the environment's deployment branches.
+
+The Resource Repository has to trust the GitHub server the job runs on (github.com, or a GitHub Enterprise Server), which its admins configure (see its README, "GitHub Actions tokens").
+
+The client-credentials grant still works: set `client-id` and `client-secret` (a confidential, client-credentials-only Keycloak client scoped `resources:write`, with the `basic` client scope so its tokens carry `sub`; see [resource-repository's Keycloak requirements doc](https://github.com/snap-one/resource-repository/blob/main/docs/keycloak-requirements.md)).
+`token-url` defaults to the shared realm every environment uses, so you don't need to know it.
+Only set it if your client lives elsewhere.
 
 ## Batches
 
@@ -137,9 +153,10 @@ A signature covers one file's bytes, so the action refuses `signatures` when sev
 | `provider` | no | Feature flag provider (e.g. `launchdarkly`, `split`), required with the flag actions above |
 | `project` | no | Provider project identifier, scoping flag targeting rules |
 | `api-base-url` | yes | Base URL of the Resource Repository API |
-| `client-id` | yes | OIDC client ID for the client-credentials grant this action exchanges for a bearer token before upload |
-| `client-secret` | yes | OIDC client secret. Pass via `secrets`, never hardcode. |
-| `token-url` | no | OIDC token endpoint to exchange at. Defaults to the shared realm all environments use; override only if your client lives elsewhere. |
+| `client-id` | no | OIDC client ID for the client-credentials grant. Leave it and `client-secret` unset to authenticate with the job's GitHub OIDC token; see [Authentication](#authentication). |
+| `client-secret` | no | OIDC client secret, with `client-id`. Pass via `secrets`, never hardcode. |
+| `token-url` | no | OIDC token endpoint to exchange `client-id`/`client-secret` at. Defaults to the shared realm all environments use; override only if your client lives elsewhere. |
+| `audience` | no | Audience to request the GitHub OIDC token for. Defaults to the origin of `api-base-url`. |
 | `retries` | no | Retry attempts for transient network/5xx failures, per file (default `3`) |
 
 ## Outputs
@@ -169,7 +186,10 @@ The token is masked via `::add-mask::` before the request runs, so it never appe
 
 ## Troubleshooting
 
-- **HTTP 401 on upload.** The API needs a `sub` claim in the token. Ask your Keycloak admin to add the `basic` client scope to the client.
+- **`the job cannot request one`.** Add `permissions: id-token: write` to the job, and to the calling job too when the upload runs in a called workflow.
+- **HTTP 401 on upload with the GitHub OIDC token.** The Resource Repository does not trust this GitHub server's tokens for that audience yet, or (on github.com) the repository is outside the organization it accepts.
+- **HTTP 401 on upload with a client.** The API needs a `sub` claim in the token. Ask your Keycloak admin to add the `basic` client scope to the client.
+- **HTTP 403 on upload.** The caller is not granted yet. Grant the subject the step log printed in the Resource Repository's **Admin > User access**, then re-run.
 - **HTTP 409 `BATCH_NAME_TAKEN`.** Another client started a batch with this name, or the batch holds another resource type. Set a different `batch-name`.
 - **`file pattern matched no files`.** Check the path relative to the workspace. Wildcards only work in the last path segment (`dist/*.c4z`, not `*/mydriver.c4z`).
 - **Files you did not expect in a batch.** Batches never close, so every run in the repo on the same UTC day joins the same batch. Set `batch-name` per run if you want them apart.
@@ -189,6 +209,6 @@ node test/upload_test.js
 ```
 
 Runs the action's upload logic against local mock servers, including success,
-retry, authentication, batch naming, multi-file and wildcard input, integrity,
+retry, authentication (client credentials and the GitHub OIDC token), batch naming, multi-file and wildcard input, integrity,
 admission, signatures, step summary, filename override, output, and blocked-release paths.
 CI runs the same test on every push/PR.

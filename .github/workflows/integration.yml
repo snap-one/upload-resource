@@ -8,10 +8,14 @@ on:
 # secrets from workflows triggered by a fork's pull_request. Real-API runs
 # only happen on main / manual dispatch.
 
-env:
-  # Same default the action itself bakes in — repeated here because the
-  # cleanup steps below call the API directly, not through the action.
-  TOKEN_URL: https://identity.snapone.com/realms/ADI/protocol/openid-connect/token
+# The action and the steps below authenticate with each job's GitHub OIDC
+# token, so this public repo holds no secret at all. The Resource Repository
+# records the jobs under the token's subject (the upload step logs it); grant
+# that subject resources:write and resources:delete on stage, the delete only
+# so these jobs can clean up after themselves.
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   smoke-test:
@@ -34,11 +38,6 @@ jobs:
           version: "0.0.0-ci.${{ github.run_id }}"
           # TODO: point at stage, never prod.
           api-base-url: ${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}
-          # TODO: a client scoped resources:write + resources:delete against
-          # stage — see docs/keycloak-requirements.md in resource-repository.
-          # The delete scope is only needed for this test's own cleanup step.
-          client-id: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          client-secret: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
 
       - name: Verify outputs
         run: |
@@ -48,12 +47,9 @@ jobs:
       - name: Clean up the uploaded resource
         if: always() && steps.upload.outputs.resource-id != ''
         env:
-          CLIENT_ID: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
         run: |
-          token=$(curl -sS -f -d grant_type=client_credentials \
-            -d "client_id=$CLIENT_ID" -d "client_secret=$CLIENT_SECRET" \
-            "$TOKEN_URL" | jq -r .access_token)
+          token=$(curl -sS -f -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}" | jq -r .value)
           curl -sS -f -X DELETE -H "Authorization: Bearer $token" \
             "${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}/api/v1/resources/${{ steps.upload.outputs.resource-id }}"
 
@@ -79,8 +75,6 @@ jobs:
           provider: ${{ vars.RESOURCE_REPOSITORY_TEST_PROVIDER }}
           project: ${{ vars.RESOURCE_REPOSITORY_TEST_PROJECT }}
           api-base-url: ${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}
-          client-id: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          client-secret: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
 
       - name: Verify outputs
         run: |
@@ -90,12 +84,9 @@ jobs:
       - name: Clean up the uploaded resource
         if: always() && steps.upload.outputs.resource-id != ''
         env:
-          CLIENT_ID: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
         run: |
-          token=$(curl -sS -f -d grant_type=client_credentials \
-            -d "client_id=$CLIENT_ID" -d "client_secret=$CLIENT_SECRET" \
-            "$TOKEN_URL" | jq -r .access_token)
+          token=$(curl -sS -f -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}" | jq -r .value)
           curl -sS -f -X DELETE -H "Authorization: Bearer $token" \
             "${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}/api/v1/resources/${{ steps.upload.outputs.resource-id }}"
 
@@ -121,22 +112,17 @@ jobs:
           # so the batch holds exactly these two files.
           batch-name: upload-resource-ci-${{ github.run_id }}-${{ github.run_attempt }}
           api-base-url: ${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}
-          client-id: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          client-secret: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
 
       - name: Verify the batch reports both files
         env:
-          CLIENT_ID: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
           BATCH_ID: ${{ steps.upload.outputs.batch-id }}
           BATCH_NAME: ${{ steps.upload.outputs.batch-name }}
           RESOURCE_IDS: ${{ steps.upload.outputs.resource-ids }}
         run: |
           test "$BATCH_NAME" = "upload-resource-ci-${{ github.run_id }}-${{ github.run_attempt }}"
           test "$(jq length <<<"$RESOURCE_IDS")" = 2
-          token=$(curl -sS -f -d grant_type=client_credentials \
-            -d "client_id=$CLIENT_ID" -d "client_secret=$CLIENT_SECRET" \
-            "$TOKEN_URL" | jq -r .access_token)
+          token=$(curl -sS -f -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}" | jq -r .value)
           curl -sS -f -H "Authorization: Bearer $token" \
             "${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}/api/v1/batches/$BATCH_ID/resources" > batch.json
           jq -e --argjson ids "$RESOURCE_IDS" --arg name "$BATCH_NAME" '
@@ -148,13 +134,10 @@ jobs:
       - name: Clean up the uploaded resources
         if: always() && steps.upload.outputs.resource-ids != ''
         env:
-          CLIENT_ID: ${{ vars.RESOURCE_REPOSITORY_TEST_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.RESOURCE_REPOSITORY_TEST_CLIENT_SECRET }}
           RESOURCE_IDS: ${{ steps.upload.outputs.resource-ids }}
         run: |
-          token=$(curl -sS -f -d grant_type=client_credentials \
-            -d "client_id=$CLIENT_ID" -d "client_secret=$CLIENT_SECRET" \
-            "$TOKEN_URL" | jq -r .access_token)
+          token=$(curl -sS -f -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}" | jq -r .value)
           for id in $(jq -r '.[]' <<<"$RESOURCE_IDS"); do
             curl -sS -f -X DELETE -H "Authorization: Bearer $token" \
               "${{ vars.RESOURCE_REPOSITORY_STAGE_URL }}/api/v1/resources/$id"
