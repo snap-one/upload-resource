@@ -17,7 +17,7 @@ jobs:
           rm -f .token-ready .resource-ready
           MOCK_STATUS=200 MOCK_BODY='{"access_token":"exchanged-token"}' MOCK_READY_FILE=.token-ready node test/mock_server.js 8892 >token-mock.log 2>&1 &
           MOCK_READY_FILE=.resource-ready node test/mock_server.js 8891 >resource-mock.log 2>&1 &
-          for attempt in {1..40}; do
+          for _ in {1..40}; do
             if [[ -f .token-ready && -f .resource-ready ]]; then
               exit 0
             fi
