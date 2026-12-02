@@ -351,6 +351,18 @@ describe('upload-resource', () => {
     assert.equal(tokenRequests, 0);
   });
 
+  test('a Cloudflare Access sign-in redirect says the request never reached the API', async () => {
+    respond = () => [302, '', {
+      location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/resources.example.com',
+      'www-authenticate': 'Cloudflare-Access resource_metadata="https://resources.example.com/.well-known/cloudflare-access-protected-resource/api/v1/resources"',
+    }];
+    await assert.rejects(run({now: NOW}), (error) => {
+      assert.match(error.message, /^Resource upload of artifact\.txt failed with HTTP 302: Cloudflare Access wants a sign-in for 127\.0\.0\.1:\d+, so the request never reached the Resource Repository/);
+      return true;
+    });
+    assert.equal(uploads.length, 1);
+  });
+
   test('Cloudflare error pages are summarized with their Ray ID', async () => {
     // Trimmed from a real WAF block of a .dmg upload.
     respond = () => [403, '<!DOCTYPE html>\n<html><head><title>Attention Required! | Cloudflare</title></head><body>\n'

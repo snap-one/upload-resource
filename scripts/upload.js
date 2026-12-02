@@ -70,6 +70,9 @@ async function requestWithRetries(url, options, retries, operation) {
 // useful part is the Ray ID the zone admin needs to find the rule that fired.
 // Origin errors also carry a cf-ray header, so key off the page markup instead.
 function describeCloudflareError(response, body) {
+  if (response.headers.get('www-authenticate')?.startsWith('Cloudflare-Access')) {
+    return `Cloudflare Access wants a sign-in for ${new URL(response.url).host}, so the request never reached the Resource Repository. That host's Access application has to let this runner through (a service token or a bypass policy); ask whoever manages its Cloudflare Access team.`;
+  }
   if (!body.includes('cf-error-details')) return null;
   const rayId = response.headers.get('cf-ray') || body.match(/Ray ID: <strong[^>]*>([^<]+)/)?.[1] || 'unknown';
   const reason = body.match(/<h1[^>]*>([^<]+)<\/h1>/)?.[1] || body.match(/<title>([^<]+)<\/title>/)?.[1] || 'Cloudflare error page';
@@ -358,6 +361,10 @@ async function run({now = new Date()} = {}) {
         method: 'POST',
         headers: {authorization: `Bearer ${apiToken}`},
         body: form,
+        // A redirect is never the API answering: following one turns the
+        // upload into a GET of whatever page it points at (a Cloudflare
+        // Access sign-in, say), which then fails as "invalid JSON".
+        redirect: 'manual',
       }, retries, `Resource upload request for ${name}`);
       const {body, json} = await parseJsonResponse(uploadResponse, `Resource upload of ${name}`, (status, text) => explainUploadFailure(status, text, auth.unauthorizedHint));
       // Stored even when the check below fails, so outputs still name it for cleanup.
