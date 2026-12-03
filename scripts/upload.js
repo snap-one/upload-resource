@@ -79,6 +79,14 @@ function describeCloudflareError(response, body) {
   return `${reason.trim()} (Cloudflare Ray ID ${rayId}). Cloudflare stopped the request before it reached the service; look up the Ray ID in the zone's Security > Events to see which rule fired.`;
 }
 
+// Uploads do not follow redirects (see the upload request), so any other 3xx
+// would otherwise surface as a bare status with an empty body.
+function describeRedirect(response) {
+  if (response.status < 300 || response.status >= 400) return null;
+  const location = response.headers.get('location') || 'no location';
+  return `the server redirected to ${location} instead of answering. Uploads do not follow redirects; set api-base-url to the address the API answers on.`;
+}
+
 function formatFinding(finding) {
   return `${finding.severity} ${finding.code}: ${finding.message}${finding.path ? ` (at ${finding.path})` : ''}`;
 }
@@ -112,7 +120,7 @@ function explainUploadFailure(status, body, unauthorizedHint) {
 async function parseJsonResponse(response, operation, explainFailure = () => null) {
   const body = await response.text();
   if (!response.ok) {
-    const detail = describeCloudflareError(response, body) ?? explainFailure(response.status, body) ?? body;
+    const detail = describeCloudflareError(response, body) ?? describeRedirect(response) ?? explainFailure(response.status, body) ?? body;
     throw new Error(`${operation} failed with HTTP ${response.status}: ${detail}`);
   }
 

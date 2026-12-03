@@ -363,6 +363,15 @@ describe('upload-resource', () => {
     assert.equal(uploads.length, 1);
   });
 
+  test('any other redirect names where it pointed, and is not followed', async () => {
+    respond = () => [308, '', {location: 'https://resources.example.com/api/v1/resources'}];
+    await assert.rejects(run({now: NOW}), (error) => {
+      assert.match(error.message, /^Resource upload of artifact\.txt failed with HTTP 308: the server redirected to https:\/\/resources\.example\.com\/api\/v1\/resources instead of answering\. Uploads do not follow redirects; set api-base-url/);
+      return true;
+    });
+    assert.equal(uploads.length, 1);
+  });
+
   test('Cloudflare error pages are summarized with their Ray ID', async () => {
     // Trimmed from a real WAF block of a .dmg upload.
     respond = () => [403, '<!DOCTYPE html>\n<html><head><title>Attention Required! | Cloudflare</title></head><body>\n'
