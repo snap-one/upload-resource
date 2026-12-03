@@ -11,6 +11,8 @@ const {run} = require('../scripts/upload');
 
 const NOW = new Date('2026-10-16T23:30:00Z');
 const SIGNATURES = '[{"keyId":"sha256:2c26","algorithm":"ecdsa-p256-sha256","signature":"MEUCIQ=="}]';
+// A JWT-shaped GitHub OIDC token; only its payload's sub is ever read.
+const ID_TOKEN = ['e30', Buffer.from(JSON.stringify({sub: 'repo:snap-one/upload-resource:environment:resource-repository'})).toString('base64url'), 'sig'].join('.');
 const BATCH = {id: '01927b2e-7a10-7cc3-8d2a-5b0f6f1f2a01', generated: false, createdBy: 'ci-sub', uploader: 'ci'};
 
 function listen(handler) {
@@ -62,6 +64,8 @@ describe('upload-resource', () => {
   let token;
   let resource;
   let tokenRequests;
+  let oidc;
+  let oidcRequests;
   let uploads;
   // Answers an upload from {body, filename, contents}; tests swap it out.
   let respond;
@@ -95,6 +99,14 @@ describe('upload-resource', () => {
       response.end('{"access_token":"exchanged-token"}');
     });
 
+    // Stands in for the runner's ACTIONS_ID_TOKEN_REQUEST_URL endpoint.
+    oidc = await listen((request, response) => {
+      const url = new URL(request.url, 'http://localhost');
+      oidcRequests.push({audience: url.searchParams.get('audience'), apiVersion: url.searchParams.get('api-version'), authorization: request.headers.authorization});
+      response.writeHead(200, {'content-type': 'application/json'});
+      response.end(JSON.stringify({value: ID_TOKEN}));
+    });
+
     resource = await listen(async (request, response) => {
       const body = (await readBody(request)).toString('latin1');
       const upload = {
@@ -112,13 +124,17 @@ describe('upload-resource', () => {
   });
 
   after(async () => {
-    await Promise.all([close(token.server), close(resource.server)]);
+    await Promise.all([close(token.server), close(oidc.server), close(resource.server)]);
     await fs.rm(tempDir, {recursive: true, force: true});
   });
 
   beforeEach(async () => {
     tokenRequests = 0;
+    oidcRequests = [];
     uploads = [];
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+    delete process.env.INPUT_AUDIENCE;
     respond = accept;
     await fs.writeFile(path.join(tempDir, 'outputs.txt'), '');
     await fs.writeFile(path.join(tempDir, 'summary.md'), '');
@@ -335,6 +351,27 @@ describe('upload-resource', () => {
     assert.equal(tokenRequests, 0);
   });
 
+  test('a Cloudflare Access sign-in redirect says the request never reached the API', async () => {
+    respond = () => [302, '', {
+      location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/resources.example.com',
+      'www-authenticate': 'Cloudflare-Access resource_metadata="https://resources.example.com/.well-known/cloudflare-access-protected-resource/api/v1/resources"',
+    }];
+    await assert.rejects(run({now: NOW}), (error) => {
+      assert.match(error.message, /^Resource upload of artifact\.txt failed with HTTP 302: Cloudflare Access wants a sign-in for 127\.0\.0\.1:\d+, so the request never reached the Resource Repository/);
+      return true;
+    });
+    assert.equal(uploads.length, 1);
+  });
+
+  test('any other redirect names where it pointed, and is not followed', async () => {
+    respond = () => [308, '', {location: 'https://resources.example.com/api/v1/resources'}];
+    await assert.rejects(run({now: NOW}), (error) => {
+      assert.match(error.message, /^Resource upload of artifact\.txt failed with HTTP 308: the server redirected to https:\/\/resources\.example\.com\/api\/v1\/resources instead of answering\. Uploads do not follow redirects; set api-base-url/);
+      return true;
+    });
+    assert.equal(uploads.length, 1);
+  });
+
   test('Cloudflare error pages are summarized with their Ray ID', async () => {
     // Trimmed from a real WAF block of a .dmg upload.
     respond = () => [403, '<!DOCTYPE html>\n<html><head><title>Attention Required! | Cloudflare</title></head><body>\n'
@@ -347,5 +384,58 @@ describe('upload-resource', () => {
       assert.doesNotMatch(error.message, /<html/);
       return true;
     });
+  });
+
+  describe('with no client-id, the job\'s GitHub OIDC token', () => {
+    beforeEach(() => {
+      process.env['INPUT_CLIENT-ID'] = '';
+      process.env['INPUT_CLIENT-SECRET'] = '';
+      process.env['INPUT_TOKEN-URL'] = '';
+      process.env.ACTIONS_ID_TOKEN_REQUEST_URL = `${oidc.url}/token?api-version=2.0`;
+      process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = 'runner-request-token';
+    });
+
+    test('is requested for the API origin, sent as the bearer token, and its subject logged', async () => {
+      const lines = await captureLog(() => run({now: NOW}));
+      assert.equal(tokenRequests, 0);
+      assert.deepEqual(oidcRequests, [{audience: resource.url, apiVersion: '2.0', authorization: 'bearer runner-request-token'}]);
+      assert.equal(uploads[0].authorization, `Bearer ${ID_TOKEN}`);
+      assert.ok(lines.includes(`::add-mask::${ID_TOKEN}`));
+      assert.ok(lines.some((line) => line.includes('as repo:snap-one/upload-resource:environment:resource-repository;')));
+    });
+
+    test('takes an explicit audience instead', async () => {
+      process.env.INPUT_AUDIENCE = 'resource-repository';
+      await run({now: NOW});
+      assert.equal(oidcRequests[0].audience, 'resource-repository');
+    });
+
+    test('is fetched afresh for every file', async () => {
+      process.env.INPUT_FILE = path.join(tempDir, 'dist', '*.bin');
+      await run({now: NOW});
+      assert.equal(oidcRequests.length, 2);
+      assert.equal(uploads.length, 2);
+    });
+
+    test('needs the job to be allowed to request it', async () => {
+      delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+      await assert.rejects(run({now: NOW}), /permissions: id-token: write/);
+      assert.equal(uploads.length, 0);
+    });
+
+    test('a 401 explains what the API must trust', async () => {
+      respond = () => [401, {error: {code: 'UNAUTHORIZED', message: 'invalid token'}}];
+      await assert.rejects(run({now: NOW}), new RegExp(`HTTP 401: .*invalid token[\\s\\S]*GitHub OIDC token for audience ${resource.url}\\.`));
+    });
+  });
+
+  test('client-id without client-secret, or the reverse, fails before uploading', async () => {
+    process.env['INPUT_CLIENT-SECRET'] = '';
+    await assert.rejects(run({now: NOW}), /client-id and client-secret go together/);
+    process.env['INPUT_CLIENT-ID'] = '';
+    process.env['INPUT_CLIENT-SECRET'] = 'shh';
+    await assert.rejects(run({now: NOW}), /client-id and client-secret go together/);
+    assert.equal(uploads.length, 0);
+    assert.equal(tokenRequests, 0);
   });
 });
